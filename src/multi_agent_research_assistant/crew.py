@@ -1,586 +1,881 @@
-from typing import List
-from crewai import Agent, Crew, Process, Task, LLM
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+import concurrent.futures
+import os
+import re
+import time
+import xml.etree.ElementTree as ET
+
+import requests
+from dotenv import load_dotenv
+from crewai import Agent, Crew, LLM, Process, Task
 from crewai.project import CrewBase, agent, crew, task
 from crewai.agents.agent_builder.base_agent import BaseAgent
-from crewai_tools import SerperDevTool, ScrapeWebsiteTool
 from crewai.tools import BaseTool
-from dotenv import load_dotenv
-import os, re, time
-import litellm
-import requests
-import concurrent.futures
+from crewai_tools import ScrapeWebsiteTool
 
-os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
 
 load_dotenv()
 
-# =================== Rate Limit Patch =====================================
-_original_completion = litellm.completion
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-def completion_with_retry(*args, **kwargs):
-    for attempt in range(4):
-        try:
-            return _original_completion(*args, **kwargs)
-        except litellm.RateLimitError:
-            wait = 20 * (attempt + 1)
-            print(f"\n⚠️ Rate limit hit. Waiting {wait}s before retry {attempt+1}/4...\n")
-            time.sleep(wait)
-        except litellm.InternalServerError:
-            wait = 15 * (attempt + 1)
-            print(f"\n🔌 Server timeout. Waiting {wait}s before retry {attempt+1}/4...\n")
-            time.sleep(wait)
-        except Exception as e:
-            print(f"\n❌ Unexpected error: {e}. Retrying {attempt+1}/4...\n")
-            time.sleep(10)
-    raise RuntimeError("Max retries exceeded.")
+NVIDIA_API_KEY = os.getenv("NVIDIA_NIM_API_KEY") or os.getenv("NVIDIA_API_KEY")
+S2_API_KEY = os.getenv("S2_API_KEY", "").strip()
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 
-litellm.completion = completion_with_retry
+if not NVIDIA_API_KEY:
+    raise EnvironmentError(
+        "NVIDIA API key is missing. Add NVIDIA_NIM_API_KEY=your_key "
+        "to the project's .env file."
+    )
 
-# =================== LLM =================================================
+# ---------------------------------------------------------------------------
+# NVIDIA NIM LLM CONFIGURATION
+# ---------------------------------------------------------------------------
+
+# Nemotron 3.5 Lightning
+# Disable thinking to ensure final text is returned.
+# Non-streaming mode avoids streaming response parsing issues.
+
+
+# NVIDIA Nemotron 3.5 Lightning
 llm = LLM(
-    model="nvidia_nim/meta/llama-3.1-70b-instruct",
+    model="nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+    api_key=NVIDIA_API_KEY,
     max_tokens=4096,
     temperature=0.1,
-    timeout=90,
+    timeout=120,
+    stream=False,
+    extra_body={
+        "chat_template_kwargs": {
+            "enable_thinking": False
+        }
+    },
 )
 
-# =================== SAFE HTTP GET ========================================
-def safe_get(url, params=None, headers=None, timeout=20):
-    base_headers = {"User-Agent": "ResearchAssistant/1.0 (academic-tool)"}
-    if headers:
-        base_headers.update(headers)
-    for attempt in range(2):
+# ---------------------------------------------------------------------------
+# Shared HTTP helper
+# ---------------------------------------------------------------------------
+
+SESSION = requests.Session()
+
+SESSION.headers.update({
+    "User-Agent": "MultiAgentResearchAssistant/1.0 (academic research tool)"
+})
+
+
+def safe_get(
+    url: str,
+    params: Optional[dict] = None,
+    headers: Optional[dict] = None,
+    timeout: int = 25,
+    retries: int = 2,
+) -> Optional[requests.Response]:
+
+    for attempt in range(retries + 1):
+
         try:
-            r = requests.get(url, params=params,
-                             headers=base_headers, timeout=timeout)
-            return r
-        except requests.exceptions.Timeout:
-            if attempt == 0:
-                time.sleep(2)
-            continue
-        except Exception:
-            return None
+            response = SESSION.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+
+            if response.status_code == 429 or response.status_code >= 500:
+
+                if attempt < retries:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+
+            response.raise_for_status()
+            return response
+
+        except requests.RequestException as exc:
+
+            print(
+                f"[HTTP] {url} attempt "
+                f"{attempt + 1}/{retries + 1}: {exc}"
+            )
+
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+
     return None
 
 
-# =================== RELEVANCE FILTER =====================================
-def is_relevant(paper: dict, query: str) -> bool:
-    stopwords = {
-        "the", "a", "an", "of", "for", "in", "on", "with", "using",
-        "based", "and", "or", "to", "is", "are", "system", "systems",
-        "2020", "2021", "2022", "2023", "2024", "2025", "2026",
-    }
-    query_words = [w.lower() for w in re.split(r'\W+', query)
-                   if w.lower() not in stopwords and len(w) > 2]
+# ---------------------------------------------------------------------------
+# Paper normalization and relevance
+# ---------------------------------------------------------------------------
 
-    if not query_words:
-        return True
-
-    title    = paper.get("title", "").lower()
-    abstract = paper.get("abstract", "").lower()
-
-    # Title match = strong signal → accept immediately
-    title_matches = sum(1 for w in query_words if w in title)
-    if title_matches >= 1:
-        return True
-
-    # Abstract fallback
-    matches   = sum(1 for w in query_words if w in abstract)
-    threshold = max(1, len(query_words) // 2)
-    return matches >= threshold
+STOPWORDS = {
+    "the", "a", "an", "of", "for", "in", "on", "with", "using",
+    "based", "and", "or", "to", "is", "are", "system", "systems",
+    "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+}
 
 
-# =================== ABSTRACT PARSER =====================================
-def parse_abstract_fields(abstract: str, title: str) -> dict:
-    """
-    Extract fields ONLY from what is actually in the abstract.
-    NEVER fabricate or infer numbers not present in the text.
-    """
-    abstract  = (abstract or "").strip()
-    sentences = re.split(r'(?<=[.!?])\s+', abstract) if abstract else []
+def query_terms(query: str) -> List[str]:
 
-    # Technical Contribution: first 2 sentences of abstract
-    contribution = " ".join(sentences[:2]) if sentences else f"See paper: {title}"
-
-    # Key Finding: only sentences that actually contain numbers + metric words
-    num_sents = [
-        s for s in sentences
-        if re.search(
-            r'\d+\.?\d*\s*(%|accuracy|F1|BLEU|ROUGE|AUC|AUROC|'
-            r'latency|ms\b|NDCG|MRR|Recall|Precision|perplexity)',
-            s, re.I)
+    return [
+        word.lower()
+        for word in re.split(r"\W+", query or "")
+        if len(word) > 2 and word.lower() not in STOPWORDS
     ]
-    # If no numeric sentence found → use last sentence (conclusion), NOT a number
-    key_finding = (num_sents[0] if num_sents
-                   else sentences[-1] if len(sentences) > 1
-                   else "See paper for findings.")
 
-    # Metrics: ONLY extract numbers actually present in abstract text
-    # DO NOT generate or infer any number not explicitly in the abstract
-    metrics_raw = re.findall(
-        r'(\d+\.?\d*\s*(?:%|accuracy|F1|BLEU|ROUGE|AUC|AUROC|'
-        r'latency|ms|NDCG|MRR|Recall|Precision|perplexity)'
-        r'[^,.\n]{0,40})',
-        abstract, re.I)
-    # "See paper" means no metrics in abstract — writer must NOT invent numbers
-    metrics = "; ".join(metrics_raw[:3]) if metrics_raw else "See paper"
 
-    # Practical Use: look for code/library mentions in abstract
-    lib = re.search(
-        r'(github\.com/\S+|pip install \S+|available at \S+)',
-        abstract, re.I)
-    practical = (
-        f"Code available: {lib.group(1)}" if lib
-        else f"See paper for implementation details: {title.split(':')[0].strip()}"
+def is_relevant(paper: Dict[str, Any], query: str) -> bool:
+
+    terms = query_terms(query)
+
+    if not terms:
+        return True
+
+    title = str(paper.get("title") or "").lower()
+    abstract = str(paper.get("abstract") or "").lower()
+
+    title_matches = sum(term in title for term in terms)
+    abstract_matches = sum(term in abstract for term in terms)
+
+    if len(terms) == 1:
+        return title_matches >= 1 or abstract_matches >= 1
+
+    return (
+        title_matches >= 1
+        or abstract_matches >= max(2, (len(terms) + 1) // 2)
+    )
+
+
+def parse_abstract_fields(
+    abstract: str,
+    title: str,
+) -> Dict[str, str]:
+
+    abstract = (abstract or "").strip()
+
+    sentences = (
+        re.split(r"(?<=[.!?])\s+", abstract)
+        if abstract else []
+    )
+
+    contribution = (
+        " ".join(sentences[:2])
+        if sentences
+        else "Abstract unavailable; consult the original paper."
+    )
+
+    metric_pattern = re.compile(
+        r"\b\d+(?:\.\d+)?\s*(?:%|accuracy|F1(?:-score)?|BLEU|ROUGE|"
+        r"AUC|AUROC|ms|milliseconds|NDCG|MRR|recall|precision|perplexity)\b",
+        re.IGNORECASE,
+    )
+
+    metric_sentences = [
+        sentence
+        for sentence in sentences
+        if metric_pattern.search(sentence)
+    ]
+
+    key_finding = (
+        metric_sentences[0]
+        if metric_sentences
+        else (
+            sentences[-1]
+            if sentences
+            else "Not stated in the available abstract."
+        )
+    )
+
+    metrics = "; ".join(metric_pattern.findall(abstract)[:5])
+
+    if not metrics:
+        metrics = "Not reported in the available abstract"
+
+    github_match = re.search(
+        r"https?://github\.com/[^\s)]+",
+        abstract,
+        re.IGNORECASE,
+    )
+
+    practical_use = (
+        f"Code link mentioned in abstract: {github_match.group(0)}"
+        if github_match
+        else "Consult the paper for implementation details."
     )
 
     return {
         "technical_contribution": contribution,
-        "key_finding":            key_finding,
-        "metrics":                metrics,
-        "practical_use":          practical,
+        "key_finding": key_finding,
+        "metrics": metrics,
+        "practical_use": practical_use,
     }
 
 
-def format_paper_block(p: dict) -> str:
-    f = parse_abstract_fields(p.get("abstract", ""), p.get("title", ""))
+def normalize_paper(
+    title: str,
+    authors: str,
+    year: Any,
+    url: str,
+    abstract: str,
+    database: str,
+) -> Optional[Dict[str, str]]:
+
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
+    url = str(url or "").strip()
+
+    if not title or not url.startswith("http"):
+        return None
+
+    try:
+        year_int = int(year)
+    except (TypeError, ValueError):
+        return None
+
+    if year_int < 2020:
+        return None
+
+    fields = parse_abstract_fields(abstract, title)
+
+    return {
+        "title": title,
+        "authors": str(authors or "Authors not listed"),
+        "year": str(year_int),
+        "url": url,
+        "abstract": str(abstract or "")[:1200],
+        "database": database,
+        **fields,
+    }
+
+
+def format_paper_block(paper: Dict[str, str]) -> str:
+
     return (
-        f"Title: {p['title']}\n"
-        f"Authors: {p['authors']}\n"
-        f"Year: {p['year']}\n"
-        f"Source: {p['url']}\n"
-        f"Database: {p['database']}\n"
-        f"Technical Contribution: {f['technical_contribution']}\n"
-        f"Key Finding: {f['key_finding']}\n"
-        f"Metrics: {f['metrics']}\n"
-        f"Practical Use: {f['practical_use']}"
+        f"Title: {paper['title']}\n"
+        f"Authors: {paper['authors']}\n"
+        f"Year: {paper['year']}\n"
+        f"Source: {paper['url']}\n"
+        f"Database: {paper['database']}\n"
+        f"Technical Contribution: {paper['technical_contribution']}\n"
+        f"Key Finding: {paper['key_finding']}\n"
+        f"Metrics: {paper['metrics']}\n"
+        f"Practical Use: {paper['practical_use']}"
     )
 
 
-# =================== SOURCE 1: arXiv ✅ PRIMARY ===========================
+# ---------------------------------------------------------------------------
+# Academic source tools
+# ---------------------------------------------------------------------------
+
 class ArxivSearchTool(BaseTool):
+
     name: str = "arxiv_search"
+
     description: str = (
-        "Search arXiv for CS/ML/AI papers (2020+). "
-        "Best source for RAG, LLM, NLP, CV papers. "
-        "Input: 2-4 word query like 'RAG retrieval 2024'"
+        "Search arXiv for recent academic papers. Input should be a short "
+        "research query, for example: 'object detection CNN'."
     )
 
-    def _run(self, query: str) -> list:
-        try:
-            import urllib.parse, xml.etree.ElementTree as ET
-            url = (
-                f"https://export.arxiv.org/api/query?"
-                f"search_query=all:{urllib.parse.quote(query)}"
-                f"&start=0&max_results=15"
-                f"&sortBy=submittedDate&sortOrder=descending"
-            )
-            r = safe_get(url, timeout=20)
-            if not r or r.status_code != 200:
-                return []
+    def _run(self, query: str) -> List[Dict[str, str]]:
 
-            root = ET.fromstring(r.content)
-            ns   = {"atom": "http://www.w3.org/2005/Atom"}
+        url = "https://export.arxiv.org/api/query"
+
+        response = safe_get(
+            url,
+            params={
+                "search_query": f"all:{query}",
+                "start": 0,
+                "max_results": 20,
+                "sortBy": "relevance",
+                "sortOrder": "descending",
+            },
+            timeout=30,
+        )
+
+        if response is None:
+            return []
+
+        try:
+            root = ET.fromstring(response.content)
+
+            ns = {
+                "atom": "http://www.w3.org/2005/Atom"
+            }
+
             papers = []
+
             for entry in root.findall("atom:entry", ns):
-                title_el  = entry.find("atom:title", ns)
-                summary   = entry.find("atom:summary", ns)
-                published = entry.find("atom:published", ns)
-                link      = entry.find("atom:id", ns)
-                authors   = [
-                    a.find("atom:name", ns).text
-                    for a in entry.findall("atom:author", ns)
-                    if a.find("atom:name", ns) is not None
-                ]
-                if title_el is not None and published is not None:
-                    year = published.text[:4]
-                    if int(year) >= 2020:
-                        p = {
-                            "title":    title_el.text.strip(),
-                            "authors":  ", ".join(authors[:4]),
-                            "year":     year,
-                            "url":      (link.text or "N/A").replace("http://", "https://"),
-                            "abstract": (summary.text or "").strip()[:600],
-                            "database": "arXiv",
-                        }
-                        if is_relevant(p, query):
-                            papers.append(p)
+
+                title_el = entry.find("atom:title", ns)
+                summary_el = entry.find("atom:summary", ns)
+                published_el = entry.find("atom:published", ns)
+                id_el = entry.find("atom:id", ns)
+
+                if (
+                    title_el is None
+                    or published_el is None
+                    or id_el is None
+                ):
+                    continue
+
+                authors = []
+
+                for author in entry.findall("atom:author", ns):
+
+                    name_el = author.find("atom:name", ns)
+
+                    if name_el is not None and name_el.text:
+                        authors.append(name_el.text.strip())
+
+                paper = normalize_paper(
+                    title=title_el.text,
+                    authors=", ".join(authors[:5]),
+                    year=published_el.text[:4],
+                    url=id_el.text,
+                    abstract=(
+                        summary_el.text
+                        if summary_el is not None
+                        else ""
+                    ),
+                    database="arXiv",
+                )
+
+                if paper and is_relevant(paper, query):
+                    papers.append(paper)
+
             return papers
-        except Exception as e:
-            print(f"[arXiv] {e}")
+
+        except (ET.ParseError, ValueError, TypeError) as exc:
+
+            print(f"[arXiv] Could not parse response: {exc}")
             return []
 
 
-# =================== SOURCE 2: OpenAlex ✅ PRIMARY ========================
-class OpenAlexTool(BaseTool):
+class OpenAlexSearchTool(BaseTool):
+
     name: str = "openalex_search"
+
     description: str = (
-        "Search OpenAlex (250M papers, free, no key). "
-        "Good for recent journal and conference papers. "
-        "Input: query string."
+        "Search OpenAlex for open-access academic works from 2020 onward. "
+        "Input a concise research query."
     )
 
-    def _run(self, query: str) -> list:
-        try:
-            r = safe_get(
-                "https://api.openalex.org/works",
-                params={
-                    "search":   query,
-                    "filter":   "publication_year:2020-2026,is_oa:true",
-                    "per_page": 15,
-                    "sort":     "relevance_score:desc",
-                    "select":   (
-                        "title,authorships,publication_year,doi,"
-                        "abstract_inverted_index,primary_location"
-                    ),
-                },
-                headers={
-                    "User-Agent": "ResearchAssistant/1.0 (mailto:research@tool.com)"
-                },
-                timeout=20,
-            )
-            if not r or r.status_code != 200:
-                return []
+    def _run(self, query: str) -> List[Dict[str, str]]:
 
+        response = safe_get(
+            "https://api.openalex.org/works",
+            params={
+                "search": query,
+                "filter": "publication_year:2020-2026,is_oa:true",
+                "per_page": 20,
+                "sort": "relevance_score:desc",
+                "select": (
+                    "title,authorships,publication_year,doi,"
+                    "abstract_inverted_index,primary_location"
+                ),
+            },
+            timeout=30,
+        )
+
+        if response is None:
+            return []
+
+        try:
+            results = response.json().get("results", [])
             papers = []
-            for item in r.json().get("results", []):
+
+            for item in results:
+
                 year = item.get("publication_year")
-                if not year or int(year) < 2020:
-                    continue
+                doi = item.get("doi") or ""
 
-                title = item.get("title") or "Untitled"
-                doi   = item.get("doi") or ""
-                url   = (doi if doi.startswith("http")
-                         else f"https://doi.org/{doi}" if doi else "")
+                url = (
+                    doi
+                    if doi.startswith("http")
+                    else f"https://doi.org/{doi}" if doi
+                    else ""
+                )
+
                 if not url:
-                    loc = item.get("primary_location") or {}
-                    url = (loc.get("landing_page_url")
-                           or loc.get("pdf_url") or "N/A")
 
-                inv      = item.get("abstract_inverted_index") or {}
-                abstract = ""
-                if inv:
-                    word_map = {
-                        pos: word
-                        for word, positions in inv.items()
-                        for pos in positions
-                    }
-                    abstract = " ".join(
-                        word_map[i] for i in sorted(word_map)
-                    )[:600]
+                    location = item.get("primary_location") or {}
 
-                authors_raw = item.get("authorships") or []
+                    url = (
+                        location.get("landing_page_url")
+                        or location.get("pdf_url")
+                        or ""
+                    )
+
+                inverted = item.get("abstract_inverted_index") or {}
+
+                words = {
+                    position: word
+                    for word, positions in inverted.items()
+                    for position in positions
+                }
+
+                abstract = " ".join(
+                    words[pos] for pos in sorted(words)
+                )[:1200]
+
+                authorships = item.get("authorships") or []
+
                 authors = ", ".join(
-                    a.get("author", {}).get("display_name", "")
-                    for a in authors_raw[:4]
+                    entry.get("author", {}).get("display_name", "")
+                    for entry in authorships[:5]
                 )
 
-                p = {
-                    "title":    title,
-                    "authors":  authors,
-                    "year":     str(year),
-                    "url":      url,
-                    "abstract": abstract,
-                    "database": "OpenAlex",
-                }
-                if is_relevant(p, query):
-                    papers.append(p)
+                paper = normalize_paper(
+                    title=item.get("title"),
+                    authors=authors,
+                    year=year,
+                    url=url,
+                    abstract=abstract,
+                    database="OpenAlex",
+                )
+
+                if paper and is_relevant(paper, query):
+                    papers.append(paper)
+
             return papers
-        except Exception as e:
-            print(f"[OpenAlex] {e}")
+
+        except (ValueError, TypeError, KeyError) as exc:
+
+            print(f"[OpenAlex] Could not parse response: {exc}")
             return []
 
 
-# =================== SOURCE 3: DOAJ ⚡ BACKUP =============================
-# Tested: sometimes times out (15s), but works with 30s timeout + retry
-# Used as backup when arXiv + OpenAlex return fewer than 5 papers
-class DoajTool(BaseTool):
+class DoajSearchTool(BaseTool):
+
     name: str = "doaj_search"
+
     description: str = (
-        "Search DOAJ open-access journals (2020+). "
-        "Backup source — used when arXiv and OpenAlex return few papers. "
-        "Input: query string."
+        "Search DOAJ open-access journals as a backup source. "
+        "Input a concise research query."
     )
 
-    def _run(self, query: str) -> list:
+    def _run(self, query: str) -> List[Dict[str, str]]:
+
+        response = safe_get(
+            f"https://doaj.org/api/search/articles/{quote(query)}",
+            params={
+                "pageSize": 15,
+                "sort": "created_date:desc",
+            },
+            timeout=35,
+        )
+
+        if response is None:
+            return []
+
         try:
-            import urllib.parse
-            # Longer timeout (30s) + 2 retries since DOAJ is slow
-            r = safe_get(
-                f"https://doaj.org/api/search/articles/{urllib.parse.quote(query)}"
-                f"?pageSize=10&sort=created_date:desc",
-                timeout=30,   # increased from 15 → 30s
-            )
-            if not r or r.status_code != 200:
-                print("[DOAJ] No response or bad status")
-                return []
-
             papers = []
-            for item in r.json().get("results", []):
-                bib  = item.get("bibjson", {})
-                year = bib.get("year")
-                if not year or int(year) < 2020:
-                    continue
 
-                doi   = next(
-                    (i.get("id") for i in bib.get("identifier", [])
-                     if i.get("type") == "doi"),
-                    None
-                )
-                links = bib.get("link", [])
-                url   = (f"https://doi.org/{doi}" if doi
-                         else links[0].get("url") if links else "N/A")
+            for item in response.json().get("results", []):
 
-                p = {
-                    "title":    bib.get("title", "Untitled"),
-                    "authors":  ", ".join(
-                        a.get("name", "")
-                        for a in bib.get("author", [])[:4]
+                bib = item.get("bibjson") or {}
+
+                identifiers = bib.get("identifier") or []
+
+                doi = next(
+                    (
+                        entry.get("id")
+                        for entry in identifiers
+                        if (
+                            entry.get("type") == "doi"
+                            and entry.get("id")
+                        )
                     ),
-                    "year":     str(year),
-                    "url":      url,
-                    "abstract": (bib.get("abstract") or "")[:600],
-                    "database": "DOAJ",
-                }
-                if is_relevant(p, query):
-                    papers.append(p)
+                    "",
+                )
+
+                links = bib.get("link") or []
+
+                url = (
+                    f"https://doi.org/{doi}"
+                    if doi
+                    else (
+                        links[0].get("url", "")
+                        if links else ""
+                    )
+                )
+
+                authors = ", ".join(
+                    entry.get("name", "")
+                    for entry in (bib.get("author") or [])[:5]
+                )
+
+                paper = normalize_paper(
+                    title=bib.get("title"),
+                    authors=authors,
+                    year=bib.get("year"),
+                    url=url,
+                    abstract=bib.get("abstract", ""),
+                    database="DOAJ",
+                )
+
+                if paper and is_relevant(paper, query):
+                    papers.append(paper)
+
             return papers
-        except Exception as e:
-            print(f"[DOAJ] {e}")
+
+        except (ValueError, TypeError, KeyError) as exc:
+
+            print(f"[DOAJ] Could not parse response: {exc}")
             return []
 
 
-# =================== SOURCE 4: Semantic Scholar (optional key) ============
-class SemanticScholarTool(BaseTool):
+class SemanticScholarSearchTool(BaseTool):
+
     name: str = "semantic_scholar_search"
+
     description: str = (
-        "Search Semantic Scholar. Needs S2_API_KEY in .env. "
-        "Auto-skipped if no key present. Input: query string."
+        "Search Semantic Scholar for recent papers. This tool requires "
+        "S2_API_KEY in the .env file."
     )
 
-    def _run(self, query: str) -> list:
+    def _run(self, query: str) -> List[Dict[str, str]]:
+
+        if not S2_API_KEY:
+            print("[Semantic Scholar] S2_API_KEY not set; skipping.")
+            return []
+
+        response = safe_get(
+            "https://api.semanticscholar.org/graph/v1/paper/search",
+            params={
+                "query": query,
+                "limit": 15,
+                "fields": (
+                    "title,authors,year,abstract,"
+                    "openAccessPdf,paperId"
+                ),
+            },
+            headers={
+                "x-api-key": S2_API_KEY
+            },
+            timeout=30,
+        )
+
+        if response is None:
+            return []
+
         try:
-            s2_key = os.getenv("S2_API_KEY", "")
-            if not s2_key:
-                print("[S2] No S2_API_KEY — skipping.")
-                return []
-            r = safe_get(
-                "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={
-                    "query":  query,
-                    "limit":  10,
-                    "fields": "title,authors,year,abstract,openAccessPdf,paperId",
-                },
-                headers={"x-api-key": s2_key},
-                timeout=20,
-            )
-            if not r or r.status_code != 200:
-                return []
             papers = []
-            for p in r.json().get("data", []):
-                year = p.get("year")
-                if year and int(year) >= 2020:
-                    pdf = p.get("openAccessPdf")
-                    url = ((pdf.get("url") if pdf else None)
-                           or f"https://www.semanticscholar.org/paper/{p.get('paperId','')}")
-                    paper = {
-                        "title":    p.get("title", "Untitled"),
-                        "authors":  ", ".join(
-                            a.get("name", "")
-                            for a in p.get("authors", [])[:4]
-                        ),
-                        "year":     str(year),
-                        "url":      url,
-                        "abstract": (p.get("abstract") or "")[:600],
-                        "database": "Semantic Scholar",
-                    }
-                    if is_relevant(paper, query):
-                        papers.append(paper)
+
+            for item in response.json().get("data", []):
+
+                pdf = item.get("openAccessPdf") or {}
+
+                url = (
+                    pdf.get("url")
+                    or (
+                        f"https://www.semanticscholar.org/paper/"
+                        f"{item.get('paperId')}"
+                        if item.get("paperId")
+                        else ""
+                    )
+                )
+
+                authors = ", ".join(
+                    author.get("name", "")
+                    for author in (item.get("authors") or [])[:5]
+                )
+
+                paper = normalize_paper(
+                    title=item.get("title"),
+                    authors=authors,
+                    year=item.get("year"),
+                    url=url,
+                    abstract=item.get("abstract", ""),
+                    database="Semantic Scholar",
+                )
+
+                if paper and is_relevant(paper, query):
+                    papers.append(paper)
+
             return papers
-        except Exception as e:
-            print(f"[S2] {e}")
+
+        except (ValueError, TypeError, KeyError) as exc:
+
+            print(f"[Semantic Scholar] Could not parse response: {exc}")
             return []
 
 
-# =================== MULTI-SOURCE ORCHESTRATOR ===========================
-# Strategy:
-#   PRIMARY:  arXiv + OpenAlex (fast, reliable, relevant)
-#   BACKUP:   DOAJ (slower, used only if primary returns < 5 papers)
-#   OPTIONAL: Semantic Scholar (needs S2_API_KEY)
-# REMOVED: CORE (irrelevant old papers), CrossRef (wrong domain results)
+# ---------------------------------------------------------------------------
+# Multi-source search tool
+# ---------------------------------------------------------------------------
+
 class MultiSourceSearchTool(BaseTool):
+
     name: str = "multi_source_search"
+
     description: str = (
-        "PRIMARY TOOL — CALL THIS FIRST. "
-        "Searches arXiv and OpenAlex (primary) + DOAJ as backup. "
-        "Only returns papers relevant to the query. "
-        "Returns pre-formatted blocks with ALL 9 fields filled. "
-        "COPY the output directly — do not rewrite. "
-        "Input: short 2-4 word query like 'RAG retrieval 2024'"
+        "Search for real academic papers. Searches arXiv and OpenAlex, "
+        "optionally Semantic Scholar, then DOAJ if fewer than five papers "
+        "were found. Input a short query of about 2-5 words."
     )
 
     def _run(self, query: str) -> str:
 
-        # ── PHASE 1: Primary sources (fast) ───────────────────────
-        primary_sources = {
-            "arXiv":            ArxivSearchTool(),
-            "OpenAlex":         OpenAlexTool(),
-            "Semantic Scholar": SemanticScholarTool(),  # skipped if no key
-        }
+        query = (query or "").strip()
 
-        all_papers    = []
-        source_counts = {}
+        if not query:
+            return "NO_PAPERS_FOUND: query was empty."
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-            futures = {
-                executor.submit(t._run, query): n
-                for n, t in primary_sources.items()
+        source_tools = [
+            ("arXiv", ArxivSearchTool()),
+            ("OpenAlex", OpenAlexSearchTool()),
+        ]
+
+        if S2_API_KEY:
+
+            source_tools.append(
+                (
+                    "Semantic Scholar",
+                    SemanticScholarSearchTool(),
+                )
+            )
+
+        all_papers: List[Dict[str, str]] = []
+        source_counts: Dict[str, int] = {}
+
+        # Run primary sources concurrently.
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(source_tools)
+        ) as executor:
+
+            future_map = {
+                executor.submit(tool._run, query): source
+                for source, tool in source_tools
             }
-            for future in concurrent.futures.as_completed(futures):
-                src = futures[future]
+
+            for future in concurrent.futures.as_completed(future_map):
+
+                source = future_map[future]
+
                 try:
-                    result = future.result(timeout=25)
-                    if isinstance(result, list):
-                        all_papers.extend(result)
-                        source_counts[src] = len(result)
-                    else:
-                        source_counts[src] = 0
-                except Exception:
-                    source_counts[src] = 0
+                    found = future.result()
+                    source_counts[source] = len(found)
+                    all_papers.extend(found)
 
-        # ── PHASE 2: DOAJ backup (only if primary found < 5 papers) ──
-        primary_count = len(all_papers)
-        if primary_count < 5:
-            print(f"[MultiSource] Primary found {primary_count} papers — trying DOAJ backup...")
+                except Exception as exc:
+
+                    source_counts[source] = 0
+                    print(f"[{source}] Search failed: {exc}")
+
+        # DOAJ is the backup if primary sources return fewer than five.
+        if len(all_papers) < 5:
+
             try:
-                doaj_papers = DoajTool()._run(query)
-                if isinstance(doaj_papers, list) and doaj_papers:
-                    all_papers.extend(doaj_papers)
-                    source_counts["DOAJ"] = len(doaj_papers)
-                    print(f"[MultiSource] DOAJ added {len(doaj_papers)} papers")
-                else:
-                    source_counts["DOAJ"] = 0
-            except Exception as e:
-                print(f"[MultiSource] DOAJ backup failed: {e}")
+                backup = DoajSearchTool()._run(query)
+
+                source_counts["DOAJ"] = len(backup)
+                all_papers.extend(backup)
+
+            except Exception as exc:
+
                 source_counts["DOAJ"] = 0
+                print(f"[DOAJ] Backup search failed: {exc}")
+
         else:
-            source_counts["DOAJ"] = 0  # not needed
+            source_counts["DOAJ"] = 0
 
-        # ── Deduplicate by title ───────────────────────────────────
-        seen, unique = set(), []
-        for p in all_papers:
-            key = p["title"].lower().strip()[:80]
-            if key not in seen:
+        # Deduplicate by normalized title.
+        unique: List[Dict[str, str]] = []
+        seen = set()
+
+        for paper in all_papers:
+
+            key = re.sub(
+                r"\W+",
+                "",
+                paper["title"].lower(),
+            )
+
+            if key and key not in seen:
                 seen.add(key)
-                unique.append(p)
+                unique.append(paper)
 
-        # ── Sort: newest first, prefer arXiv/S2 ───────────────────
-        db_priority = {
-            "arXiv": 4, "Semantic Scholar": 4,
-            "OpenAlex": 3, "DOAJ": 1,
-        }
         unique.sort(
-            key=lambda p: (
-                int(p.get("year", 0)),
-                db_priority.get(p["database"], 0),
+            key=lambda paper: (
+                int(paper["year"]),
+                paper["database"] in (
+                    "arXiv",
+                    "Semantic Scholar",
+                ),
             ),
             reverse=True,
         )
 
-        counts_str = " | ".join(
-            f"{s}={c}" for s, c in source_counts.items() if c > 0
-        )
-
         if not unique:
-            all_counts = " | ".join(
-                f"{s}={c}" for s, c in source_counts.items()
+
+            counts = ", ".join(
+                f"{name}={count}"
+                for name, count in source_counts.items()
             )
+
             return (
-                f"NO_PAPERS_FOUND for query='{query}'. "
-                f"Sources: {all_counts}. "
-                f"Try a 2-word query without year."
+                f"NO_PAPERS_FOUND for query '{query}'. "
+                f"Source results: {counts}. "
+                "Try a broader or shorter query."
             )
 
-        blocks = [format_paper_block(p) for p in unique[:10]]
-        header = (
-            f"FOUND {len(unique)} relevant papers | {counts_str}\n"
-            f"COPY THESE BLOCKS DIRECTLY — do not rewrite.\n\n"
+        blocks = [
+            format_paper_block(paper)
+            for paper in unique[:10]
+        ]
+
+        counts = ", ".join(
+            f"{name}={count}"
+            for name, count in source_counts.items()
         )
-        return header + "\n\n---\n\n".join(blocks)
+
+        return (
+            f"FOUND {len(unique)} academic papers. "
+            f"Source counts: {counts}\n"
+            "The following records were retrieved from academic APIs. "
+            "Use only these records; do not invent paper titles, authors, "
+            "URLs, years, results, or metrics.\n\n"
+            + "\n\n---\n\n".join(blocks)
+        )
 
 
-# =================== Tool Instances =======================================
-multi_source_search   = MultiSourceSearchTool()
-arxiv_tool            = ArxivSearchTool()
-openalex_tool         = OpenAlexTool()
-doaj_tool             = DoajTool()
-semantic_scholar_tool = SemanticScholarTool()
+# ---------------------------------------------------------------------------
+# Tool instances
+# ---------------------------------------------------------------------------
 
-web_search = SerperDevTool(
-    name="search",
-    description=(
-        "Last-resort web search. ONLY if multi_source_search returns NO_PAPERS_FOUND. "
-        "Query: topic + site:arxiv.org + year. Example: 'RAG retrieval site:arxiv.org 2024'"
+multi_source_search = MultiSourceSearchTool()
+arxiv_tool = ArxivSearchTool()
+openalex_tool = OpenAlexSearchTool()
+doaj_tool = DoajSearchTool()
+semantic_scholar_tool = SemanticScholarSearchTool()
+
+research_tools = [
+    multi_source_search,
+    arxiv_tool,
+    openalex_tool,
+    doaj_tool,
+    semantic_scholar_tool,
+]
+
+# Serper is optional.
+if SERPER_API_KEY:
+
+    from crewai_tools import SerperDevTool
+
+    research_tools.append(
+        SerperDevTool(
+            api_key=SERPER_API_KEY,
+            name="web_search",
+            description=(
+                "Last-resort web search only when academic database "
+                "searches return no papers. Prefer academic publisher "
+                "and preprint pages."
+            ),
+        )
     )
-)
-web_scrape = ScrapeWebsiteTool(name="scrape")
+
+# Scraping is optional.
+try:
+
+    web_scrape = ScrapeWebsiteTool()
+    research_tools.append(web_scrape)
+
+except Exception as exc:
+
+    print(
+        f"[Tools] Website scraper could not be initialized: {exc}"
+    )
 
 
-# =================== GUARDRAIL ===========================================
-# MINIMAL guardrail — just check if ANY paper content exists
-# Strict guardrail was causing infinite loops
-def validate_research(result):
-    raw = result.raw
+# ---------------------------------------------------------------------------
+# Research validation
+# ---------------------------------------------------------------------------
 
-    # Only fail if output is completely empty or just an error message
-    if not raw or len(raw.strip()) < 50:
-        return (False, (
-            "Output is empty. Call multi_source_search('RAG retrieval') "
-            "and paste the results directly."
-        ))
+def validate_research(result: Any):
 
-    # If tool found nothing and agent gave up
-    if "NO_PAPERS_FOUND" in raw and "Title:" not in raw and "http" not in raw:
-        return (False, (
-            "No papers found. Try: arxiv_search('retrieval augmented generation') "
-            "or openalex_search('RAG LLM')"
-        ))
+    raw = getattr(result, "raw", "") or ""
+    text = raw.strip()
 
-    # Pass everything else — writer will work with whatever researcher found
-    return (True, raw)
+    if not text:
+
+        return (
+            False,
+            "Research output is empty. Search academic sources again.",
+        )
+
+    if "NO_PAPERS_FOUND" in text.upper():
+
+        return (
+            False,
+            "No academic papers were retrieved. "
+            "Do not write a report from general knowledge. "
+            "Try a broader 2-4 word academic search query.",
+        )
+
+    title_count = len(
+        re.findall(
+            r"(?im)^\s*Title\s*:",
+            text,
+        )
+    )
+
+    url_count = len(
+        re.findall(
+            r"https?://\S+",
+            text,
+        )
+    )
+
+    if title_count == 0 or url_count == 0:
+
+        return (
+            False,
+            "The research result does not contain traceable paper "
+            "titles and source URLs. Search academic databases and "
+            "return the source records directly. Do not invent references.",
+        )
+
+    return True, text
 
 
-# =================== Crew ================================================
+# ---------------------------------------------------------------------------
+# Crew definition
+# ---------------------------------------------------------------------------
+
 @CrewBase
-class ResearchAssistantCrew():
+class ResearchAssistantCrew:
+
     agents: List[BaseAgent]
-    tasks:  List[Task]
+    tasks: List[Task]
+
     agents_config = "config/agents.yaml"
-    tasks_config  = "config/tasks.yaml"
+    tasks_config = "config/tasks.yaml"
 
     @agent
     def planner_agent(self) -> Agent:
+
         return Agent(
             config=self.agents_config["planner_agent"],
-            llm=llm, verbose=True, max_iter=2,
+            llm=llm,
+            verbose=True,
+            max_iter=2,
             respect_context_window=True,
         )
 
     @agent
     def researcher_agent(self) -> Agent:
+
         return Agent(
             config=self.agents_config["researcher_agent"],
             llm=llm,
-            tools=[
-                multi_source_search,    # PRIMARY — arXiv+OpenAlex, DOAJ backup
-                arxiv_tool,             # individual fallbacks
-                openalex_tool,
-                doaj_tool,              # individual DOAJ fallback
-                semantic_scholar_tool,  # needs S2_API_KEY
-                web_search,             # last resort
-                web_scrape,
-            ],
+            tools=research_tools,
             verbose=True,
             max_iter=7,
             respect_context_window=True,
@@ -588,27 +883,36 @@ class ResearchAssistantCrew():
 
     @agent
     def writer_agent(self) -> Agent:
+
         return Agent(
             config=self.agents_config["writer_agent"],
-            llm=llm, verbose=True, max_iter=2,
+            llm=llm,
+            verbose=True,
+            max_iter=2,
             respect_context_window=True,
         )
 
     @agent
     def review_agent(self) -> Agent:
+
         return Agent(
             config=self.agents_config["review_agent"],
-            llm=llm, verbose=True,
+            llm=llm,
+            verbose=True,
             max_iter=1,
             respect_context_window=True,
         )
 
     @task
     def planning_task(self) -> Task:
-        return Task(config=self.tasks_config["planning_task"])
+
+        return Task(
+            config=self.tasks_config["planning_task"],
+        )
 
     @task
     def research_task(self) -> Task:
+
         return Task(
             config=self.tasks_config["research_task"],
             context=[self.planning_task()],
@@ -618,6 +922,7 @@ class ResearchAssistantCrew():
 
     @task
     def writing_task(self) -> Task:
+
         return Task(
             config=self.tasks_config["writing_task"],
             context=[self.research_task()],
@@ -625,6 +930,7 @@ class ResearchAssistantCrew():
 
     @task
     def review_task(self) -> Task:
+
         return Task(
             config=self.tasks_config["review_task"],
             context=[self.writing_task()],
@@ -633,10 +939,11 @@ class ResearchAssistantCrew():
 
     @crew
     def crew(self) -> Crew:
+
         return Crew(
             agents=self.agents,
             tasks=self.tasks,
             process=Process.sequential,
             verbose=True,
-            max_rpm=15,
+            max_rpm=10,
         )

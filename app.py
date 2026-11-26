@@ -1,3 +1,4 @@
+
 import sys
 import os
 import time
@@ -40,7 +41,7 @@ with st.sidebar:
     | DOAJ | Journals |
     """)
     st.divider()
-    st.info("Powered by NVIDIA NIM + Llama 3.1 70B")
+    st.info("Powered by NVIDIA NIM + Nemotron 3.5 Lightning 30B A3B")
 
 # ── Main UI ────────────────────────────────────────────────────────────────
 st.title("🔬 Multi-Agent Academic Research Assistant")
@@ -69,10 +70,10 @@ if col1.button("🚀 Start Research", type="primary"):
         log_area = st.empty()
 
         agent_states = {
-            "🎯 Planner":    "⏳ Waiting",
+            "🎯 Planner": "⏳ Waiting",
             "🔍 Researcher": "⏳ Waiting",
-            "✍️ Writer":     "⏳ Waiting",
-            "🧐 Reviewer":   "⏳ Waiting",
+            "✍️ Writer": "⏳ Waiting",
+            "🧐 Reviewer": "⏳ Waiting",
         }
 
         def render_status(states):
@@ -110,29 +111,29 @@ if col1.button("🚀 Start Research", type="primary"):
         thread = threading.Thread(target=run_crew, daemon=True)
         thread.start()
 
-        log_messages  = []
+        log_messages = []
         report_content = None
-        error_msg      = None
-        running        = True
+        error_msg = None
+        running = True
 
         # ── One-time flags ─────────────────────────────────────────
         flags = {
-            "planner_started":         False,
-            "planner_done":            False,
-            "researcher_started":      False,
-            "multi_source_called":     False,   # fires when any academic tool is called
-            "arxiv_individual":        False,   # fires if arxiv_search called individually
+            "planner_started": False,
+            "planner_done": False,
+            "researcher_started": False,
+            "multi_source_called": False,
+            "arxiv_individual": False,
             "semantic_scholar_called": False,
-            "core_called":             False,
-            "doaj_called":             False,
-            "web_searched":            False,
-            "scraped":                 False,
-            "guardrail_failed":        False,
-            "guardrail_passed":        False,
-            "researcher_done":         False,
-            "writer_started":          False,
-            "writer_done":             False,
-            "reviewer_started":        False,
+            "core_called": False,
+            "doaj_called": False,
+            "web_searched": False,
+            "scraped": False,
+            "guardrail_failed": False,
+            "guardrail_passed": False,
+            "researcher_done": False,
+            "writer_started": False,
+            "writer_done": False,
+            "reviewer_started": False,
         }
 
         def add_log(msg):
@@ -200,7 +201,7 @@ if col1.button("🚀 Start Research", type="primary"):
                             "research_task" in text.lower()
                         ):
                             flags["researcher_started"] = True
-                            agent_states["🎯 Planner"]    = "✅ Done"
+                            agent_states["🎯 Planner"] = "✅ Done"
                             agent_states["🔍 Researcher"] = "🔄 Running..."
                             render_status(agent_states)
                             add_log(
@@ -302,7 +303,7 @@ if col1.button("🚀 Start Research", type="primary"):
                         ):
                             flags["writer_started"] = True
                             agent_states["🔍 Researcher"] = "✅ Done"
-                            agent_states["✍️ Writer"]     = "🔄 Running..."
+                            agent_states["✍️ Writer"] = "🔄 Running..."
                             render_status(agent_states)
                             add_log(
                                 "✍️ **Writer** is generating technical report "
@@ -325,7 +326,7 @@ if col1.button("🚀 Start Research", type="primary"):
                             "review_task" in text.lower()
                         ):
                             flags["reviewer_started"] = True
-                            agent_states["✍️ Writer"]   = "✅ Done"
+                            agent_states["✍️ Writer"] = "✅ Done"
                             agent_states["🧐 Reviewer"] = "🔄 Running..."
                             render_status(agent_states)
                             add_log(
@@ -381,6 +382,6 @@ else:
 st.divider()
 st.caption(
     f"© {datetime.now().year} Multi-Agent Research Assistant | "
-    "Powered by NVIDIA NIM + Llama 3.1 70B | "
+    "Powered by NVIDIA NIM + Nemotron 3.5 Lightning 30B A3B | "
     "Sources: arXiv · Semantic Scholar · CORE · DOAJ"
 )

@@ -1,43 +1,48 @@
 ✅ VERIFIED TECH REPORT
 
-Retrieval-Augmented Generation (RAG) Systems: Technical State-of-the-Art Report
-==========================================================================
+# Multi-Agent Systems in AI: A Technical Report
 
-## 1. Core Architectural Framework & Domain Shifts (2020-2026)
+## 1. Introduction
 
-Upadhyay et al. introduce the TREC 2025 RAG Track, a shared evaluation framework using MS MARCO V2.1 with long narrative queries, addressing the gap between short keyword queries and deep search tasks requiring multi-sentence reasoning responses [1]. This track advances research on systems that integrate retrieval and generation to address complex, real-world information needs.
+Multi-agent systems (MAS) have become a central paradigm in artificial intelligence, enabling distributed problem-solving and collaborative decision-making across diverse domains. Recent research demonstrates that MAS can leverage the strengths of individual agents to achieve performance unattainable by single systems. This report surveys four representative 2025 papers that advance MAS methodologies, focusing on transformer architectures, context engineering, principle-based prompting, and security applications.
 
-Boghdady presents a RAG-Enhanced Question Answering system for Islamic Studies, integrating semantic retrieval with generative reasoning, and leveraging the Gemini language model [2]. Miao et al. conduct a scoping review on improving large language model applications in the medical and nursing domains with Retrieval-Augmented Generation, highlighting the need for a comprehensive understanding of RAG's specific architecture and applications in medical and nursing reasoning [3].
+## 2. Survey of Individual Papers
 
-Rahman et al. emphasize the need for strong fact-checking frameworks that integrate advanced prompting strategies, domain-specific fine-tuning, and retrieval-augmented generation to combat misinformation in large language models [4].
+### AOAD-MAT: Transformer-based multi-agent deep reinforcement learning model considering agents' order of action decisions
+Takayama and Fujita (2025) propose AOAD-MAT, a transformer-based MARL model that incorporates agents' action-decision order. The model aims to improve cooperative learning efficiency by dynamically adjusting the sequence in which agents make decisions. The experimental results demonstrate that AOAD-MAT outperforms existing MAT and other baseline models, validating the effectiveness of order adjustment in multi-agent reinforcement learning.
 
-## 2. Quantitative Performance & Benchmarking Matrix
+### Context Engineering for Multi-Agent LLM Code Assistants Using Elicit, NotebookLM, ChatGPT, and Claude Code
+Haseeb (2025) presents a context engineering workflow designed for multi-agent LLM code assistants. The approach combines an Intent Translator (GPT-5), Elicit-powered semantic literature retrieval, NotebookLM-based document synthesis, and a Claude Code multi-agent system for code generation and validation. The study discusses implications for deploying LLM-based coding assistants in production, offering lessons learned regarding context management and future research directions.
 
-| Model/Method/Framework | Year | Database | Architecture | Dataset/Benchmark | Key Metric | Advantage |
-| --- | --- | --- | --- | --- | --- | --- |
-| TREC 2025 RAG Track | 2026 | MS MARCO V2.1 | Retrieval-Augmented Generation | MS MARCO V2.1 narrative queries | Mean Average Precision (MAP) | Advances research on systems integrating retrieval and generation |
-| RAG-Enhanced Question Answering | 2025 | Curated Islamic classical sources | Gemini language model | General Islamic Knowledge Question Answering | F1-score | Integrates semantic retrieval with generative reasoning |
-| Retrieval-Augmented Generation | 2025 | PubMed, Web of Science, IEEE Xplore, arXiv | Large Language Models | Medical and nursing domains | ROUGE-L score | Improves large language model applications in medical and nursing domains |
-| Fact-Checking Framework | 2026 | Internet corpora | Large Language Models | Fact-checking and factuality evaluation | Accuracy | Combats misinformation in large language models |
+### Don't Just Demo, Teach Me the Principles: A Principle-Based Multi-Agent Prompting Strategy for Text Classification
+Wei, Dimitriadis, Xu, and Shen (2025) introduce PRINCIPLE-BASED PROMPTING, a multi-agent strategy for text classification. The method involves multiple LLM agents independently generating candidate principles from demonstration samples, consolidating these principles via a finalizer agent, and subsequently deploying them to a classifier agent. Ablation studies indicate that label information and the multi-agent cooperative framework are critical for generating high-quality principles that facilitate downstream classification tasks.
 
-## 3. Production Bottlenecks & Open Engineering Gaps
+### PhishDebate: An LLM-Based Multi-Agent Framework for Phishing Website Detection
+Li, Manickam, Chong, and Karuppayah (2025) describe PhishDebate, an LLM-based multi-agent framework for detecting phishing websites. The framework addresses the limitations of single-agent classification, which is prone to hallucination and lacks interpretability. PhishDebate employs a modular design enabling agent-level configurability, facilitating adaptation to varying resource and application requirements and supporting scalability to high-velocity, large-scale security data environments.
 
-Miao et al. note that medical RAG requires curating domain corpora from PubMed, IEEE Xplore, and Web of Science separately, introducing indexing overhead not present in general-purpose RAG systems [3]. Boghdady highlights the challenge of integrating semantic retrieval with generative reasoning in a RAG-Enhanced Question Answering system, requiring dedicated indexing pipelines [2].
+## 3. Comparative Analysis
 
-Rahman et al. emphasize the need for robust fact-checking frameworks that can combat misinformation in large language models, leveraging advanced prompting strategies and domain-specific fine-tuning [4]. Upadhyay et al. mention the computational cost of evaluating RAG systems on large-scale datasets like MS MARCO V2.1, requiring efficient indexing and retrieval mechanisms [1].
+Across the surveyed papers, a common theme is the utilization of multiple agents—whether reinforcement learning agents, LLM-based collaborators, or specialized classifiers—to address complex tasks. AOAD-MAT focuses on optimizing decision-order within a MARL framework to enhance cooperative learning. The context engineering paper by Haseeb outlines a practical workflow for integrating multiple AI components to extend LLM capabilities in software engineering. Wei et al. demonstrate a prompting strategy that leverages multi-agent cooperation to improve text classification performance. Meanwhile, PhishDebate presents a framework specifically designed to improve the robustness and interpretability of phishing detection through multi-agent debate.
 
-## 4. Practical Infrastructure Deployment Roadmap
+## 4. Deployment Recommendations
 
-Boghdady shows that combining Gemini with a curated domain vector index outperforms general web RAG — build your domain index from authoritative sources (e.g., PubMed for medical, classical texts for Islamic QA) before connecting to the generation step using LlamaIndex [2]. Miao et al. suggest using PubMed, Web of Science, IEEE Xplore, and arXiv databases to curate domain corpora for medical RAG, leveraging dedicated indexing pipelines [3].
+Based on the reviewed literature, the following deployment considerations are recommended:
 
-Rahman et al. recommend integrating advanced prompting strategies, domain-specific fine-tuning, and retrieval-augmented generation to combat misinformation in large language models, using frameworks like Gemini or GPT-4 [4]. Upadhyay et al. propose using the TREC 2025 RAG Track as a shared evaluation framework for RAG systems, leveraging the MS MARCO V2.1 dataset [1].
+*   **For MARL implementations (Takayama & Fujita, 2025):** If the application requires cooperative decision-making among learning agents, incorporating an action-decision order adjustment mechanism, as demonstrated in AOAD-MAT, may improve learning efficiency and final performance. Deployment should include mechanisms for dynamically reordering agent actions based on the specific task dynamics.
+*   **For LLM code assistants (Haseeb, 2025):** The context engineering workflow provides a structured approach to mitigate context limitations in multi-file projects. Deployment should integrate the proposed components—Intent Translator, semantic retrieval, document synthesis, and the multi-agent code generation system—to manage context effectively and validate generated code.
+*   **For text classification tasks (Wei et al., 2025):** The PRINCIPLE-BASED PROMPTING strategy offers a method to improve classification quality when demonstration samples are available. Deployment is recommended for scenarios where generating high-quality, label-informed principles is beneficial, though the reliance on demonstration samples should be verified for the specific use case.
+*   **For phishing detection systems (Li et al., 2025):** The PhishDebate framework's modular design allows for configurability and scalability. Deployment should consider the agent-level configurability features to adapt the system to specific resource constraints and security data velocities.
+
+## 5. Conclusions
+
+This report surveyed four 2025 papers on multi-agent systems in AI. The studies collectively highlight the versatility of MAS approaches, ranging from optimizing decision-order in reinforcement learning to enhancing LLM capabilities through context engineering and prompting strategies. Each paper provides specific contributions and experimental or analytical findings that advance the understanding and application of multi-agent methodologies.
 
 ## References
 
-[1] Upadhyay, S., Thakur, N., Pradeep, R., & Craswell, N. (2026). Overview of the TREC 2025 Retrieval Augmented Generation (RAG) Track. http://arxiv.org/abs/2603.09891
+Haseeb, M. (2025). Context Engineering for Multi-Agent LLM Code Assistants Using Elicit, NotebookLM, ChatGPT, and Claude Code. *arXiv preprint*. http://arxiv.org/abs/2508.08322v1
 
-[2] Boghdady, M. (2025). Tokenizers United at QIAS-2025: RAG-Enhanced Question Answering for Islamic Studies by Integrating Semantic Retrieval with Generative Reasoning. https://doi.org/10.18653/v1/2025.arabicnlp-sharedtasks.133
+Li, W., Manickam, S., Chong, Y.-w., & Karuppayah, S. (2025). PhishDebate: An LLM-Based Multi-Agent Framework for Phishing Website Detection. *arXiv preprint*. http://arxiv.org/abs/2506.15656v2
 
-[3] Miao, Y., Zhao, Y., Luo, Y., & Wang, H. (2025). Improving Large Language Model Applications in the Medical and Nursing Domains With Retrieval-Augmented Generation: Scoping Review. https://doi.org/10.2196/80557
+Takayama, S., & Fujita, K. (2025). AOAD-MAT: Transformer-based multi-agent deep reinforcement learning model considering agents' order of action decisions. *arXiv preprint*. http://arxiv.org/abs/2510.13343v1
 
-[4] Rahman, S. M. A. U., Islam, M. A., Alam, M. M., & Zeba, M. (2026). Hallucination to truth: a review of fact-checking and factuality evaluation in large language models. https://doi.org/10.1007/s10462-025-11454-w
+Wei, P., Dimitriadis, D., Xu, Y., & Shen, M. (2025). Don't Just Demo, Teach Me the Principles: A Principle-Based Multi-Agent Prompting Strategy for Text Classification. *arXiv preprint*. http://arxiv.org/abs/2502.07165v1
