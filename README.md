@@ -223,7 +223,7 @@ The final report can be viewed in the Streamlit interface and downloaded as a Ma
 
 **Project Demonstration Video:**
 
-[Watch the Demo](https://drive.google.com/file/d/1ZkaS9_WxvelFx0TPR1Fuo-4nQQ-tmF0i/view?usp=sharing)
+[Watch the Demo](https://www.loom.com/share/51be30f7a80b4dc18fbdf1f539bd9398)
 
 ---
 
